@@ -236,7 +236,7 @@ class _HomePageState extends State<HomePage> {
           final max = dur.inMilliseconds.toDouble();
           return Row(children: [
             Text(_time(pos), style: const TextStyle(fontSize: 11)),
-            Expanded(child: Slider(value: pos.inMilliseconds.toDouble().clamp(0, max > 0 ? max : 1),
+            Expanded(child: Slider(value: pos.inMilliseconds.toDouble().clamp(0, max > 0 ? max : 1).toDouble(),
               max: max > 0 ? max : 1, onChanged: max <= 0 ? null : (v) => player.seek(Duration(milliseconds: v.toInt())))),
             Text(_time(dur), style: const TextStyle(fontSize: 11)),
           ]);
