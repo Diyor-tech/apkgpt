@@ -23,6 +23,26 @@ jobs:
           cache: true
       - name: Generate Android project
         run: flutter create --platforms=android --org com.lanaudio .
+      - name: Ensure Android network permissions
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("android/app/src/main/AndroidManifest.xml")
+          s = p.read_text()
+          marker = '<application'
+          permissions = [
+              '    <uses-permission android:name="android.permission.INTERNET"/>',
+              '    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>',
+          ]
+          missing = [line for line in permissions if line.split('"')[1] not in s]
+          if missing:
+              i = s.find(marker)
+              if i < 0:
+                  raise SystemExit("AndroidManifest.xml has no <application> element")
+              s = s[:i] + "\n".join(missing) + "\n    " + s[i:]
+              p.write_text(s)
+          print(p.read_text())
+          PY
       - name: Resolve packages
         run: flutter pub get
       - name: Build release APK
