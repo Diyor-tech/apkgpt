@@ -23,33 +23,55 @@ jobs:
           cache: true
       - name: Generate Android project
         run: flutter create --platforms=android --org com.lanaudio .
-      - name: Ensure Android network permissions
+      - name: Configure NewPipe Android requirements
         run: |
           python3 - <<'PY'
           from pathlib import Path
-          p = Path("android/app/src/main/AndroidManifest.xml")
-          s = p.read_text()
-          marker = '<application'
-          permissions = [
-              '    <uses-permission android:name="android.permission.INTERNET"/>',
-              '    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>',
-          ]
-          missing = [line for line in permissions if line.split('"')[1] not in s]
-          if missing:
-              i = s.find(marker)
-              if i < 0:
-                  raise SystemExit("AndroidManifest.xml has no <application> element")
-              s = s[:i] + "\n".join(missing) + "\n    " + s[i:]
-              p.write_text(s)
-          print(p.read_text())
+          import re
+
+          root = Path("android/build.gradle.kts")
+          if not root.exists():
+              raise SystemExit("Expected Kotlin DSL android/build.gradle.kts")
+          s = root.read_text()
+          if "jitpack.io" not in s:
+              s = re.sub(
+                  r"(allprojects\\s*\\{\\s*repositories\\s*\\{)",
+                  r'\\1\\n        maven { url = uri("https://jitpack.io") }',
+                  s,
+                  count=1,
+              )
+          root.write_text(s)
+
+          app = Path("android/app/build.gradle.kts")
+          s = app.read_text()
+          if "isCoreLibraryDesugaringEnabled" not in s:
+              s = re.sub(
+                  r"(compileOptions\\s*\\{)",
+                  r"\\1\\n        isCoreLibraryDesugaringEnabled = true",
+                  s,
+                  count=1,
+              )
+          if "coreLibraryDesugaring(" not in s:
+              s += '\\ndependencies {\\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.5")\\n}\\n'
+          s = re.sub(r"minSdk = flutter\\.minSdkVersion", "minSdk = 24", s)
+          app.write_text(s)
+
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          xml = manifest.read_text()
+          if 'android.permission.INTERNET' not in xml:
+              xml = xml.replace('<application', '    <uses-permission android:name="android.permission.INTERNET"/>\\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>\\n    <application', 1)
+          manifest.write_text(xml)
+          print(root.read_text())
+          print(app.read_text())
+          print(manifest.read_text())
           PY
       - name: Resolve packages
         run: flutter pub get
-      - name: Build release APK
-        run: flutter build apk --release
-      - name: Analyze (non-blocking)
+      - name: Analyze
         run: flutter analyze --no-fatal-infos --no-fatal-warnings
         continue-on-error: true
+      - name: Build release APK
+        run: flutter build apk --release
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
