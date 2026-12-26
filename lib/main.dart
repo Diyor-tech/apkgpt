@@ -265,7 +265,7 @@ class _HomePageState extends State<HomePage> {
 
       await player.setUrl(audioUrl);
       if (!mounted || requestId != generation) return;
-      await player.play();
+      unawaited(player.play());
 
       final prefs = await SharedPreferences.getInstance();
       history.removeWhere((item) => item.id == track.id);
@@ -326,8 +326,6 @@ class _HomePageState extends State<HomePage> {
       final file = File('${directory.path}/${safeName}_${track.id}.audio');
       sink = file.openWrite();
       await response.pipe(sink);
-      await sink.flush();
-      await sink.close();
       sink = null;
       client.close();
 
