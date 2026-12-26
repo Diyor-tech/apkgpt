@@ -1,0 +1,485 @@
+From c651b08891de895cd5d4552b5dfe19a905332146 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 05:16:14 +0000
+Subject: [PATCH 1/2] CI: add R8 rules for NewPipe, run tests, report build
+ errors
+
+---
+ .github/workflows/build-apk.yml | 38 ++++++++++++++++++++++++++++++---
+ 1 file changed, 35 insertions(+), 3 deletions(-)
+
+diff --git a/.github/workflows/build-apk.yml b/.github/workflows/build-apk.yml
+index 8fe3a5e..8b0f13d 100644
+--- a/.github/workflows/build-apk.yml
++++ b/.github/workflows/build-apk.yml
+@@ -21,8 +21,12 @@ jobs:
+         with:
+           channel: stable
+           cache: true
++      - name: Show tool versions
++        run: flutter --version
+       - name: Generate Android project
+-        run: flutter create --platforms=android --org com.lanaudio .
++        run: |
++          flutter create --platforms=android --org com.lanaudio .
++          rm -f test/widget_test.dart
+       - name: Configure NewPipe Android requirements
+         run: |
+           python3 - <<'PY'
+@@ -44,6 +48,21 @@ jobs:
+           s = s.replace("minSdk = flutter.minSdkVersion", "minSdk = 24")
+           app.write_text(s)
+ 
++          # R8: NewPipe Extractor uses Rhino and protobuf through reflection.
++          Path("android/app/proguard-rules.pro").write_text(nl.join([
++              "-keep class org.mozilla.javascript.** { *; }",
++              "-keep class org.mozilla.classfile.ClassFileWriter",
++              "-keep class org.schabi.newpipe.extractor.timeago.patterns.** { *; }",
++              "-keep class * extends com.google.protobuf.GeneratedMessageLite { *; }",
++              "-dontwarn org.mozilla.javascript.**",
++              "-dontwarn java.beans.**",
++              "-dontwarn javax.script.**",
++              "-dontwarn jdk.dynalink.**",
++              "-dontwarn com.google.re2j.**",
++          ]) + nl)
++          assert "jitpack.io" in root.read_text(), "JitPack was not added"
++          assert "isCoreLibraryDesugaringEnabled" in app.read_text(), "desugaring was not enabled"
++
+           manifest = Path("android/app/src/main/AndroidManifest.xml")
+           xml = manifest.read_text()
+           if 'android.permission.INTERNET' not in xml:
+@@ -58,9 +77,22 @@ jobs:
+         run: flutter pub get
+       - name: Analyze
+         run: flutter analyze --no-fatal-infos --no-fatal-warnings
+-        continue-on-error: true
++      - name: Test
++        run: flutter test
+       - name: Build release APK
+-        run: flutter build apk --release
++        shell: bash
++        run: |
++          set -o pipefail
++          flutter build apk --release 2>&1 | tee build.log
++      - name: Show build error
++        if: failure()
++        run: |
++          [ -f build.log ] || exit 0
++          msg=$(grep -E -A8 'What went wrong|^e: |Missing class|error:' build.log | head -60)
++          [ -n "$msg" ] || msg=$(tail -40 build.log)
++          msg=${msg//'%'/'%25'}
++          msg=${msg//$'\n'/'%0A'}
++          echo "::error title=Build failed::$msg"
+       - name: Upload APK
+         uses: actions/upload-artifact@v4
+         with:
+-- 
+2.43.0
+
+
+From 5e19ccb37d58f760835c657e4c5215d042d1d330 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 05:16:14 +0000
+Subject: [PATCH 2/2] Fix link parsing, loading hangs, track skipping and
+ downloads
+
+---
+ lib/main.dart              | 155 ++++++++++++++++++-------------------
+ lib/youtube_url.dart       |  28 +++++++
+ test/youtube_url_test.dart |  32 ++++++++
+ 3 files changed, 135 insertions(+), 80 deletions(-)
+ create mode 100644 lib/youtube_url.dart
+ create mode 100644 test/youtube_url_test.dart
+
+diff --git a/lib/main.dart b/lib/main.dart
+index 9a3100c..5051795 100644
+--- a/lib/main.dart
++++ b/lib/main.dart
+@@ -7,6 +7,8 @@ import 'package:path_provider/path_provider.dart';
+ import 'package:shared_preferences/shared_preferences.dart';
+ import 'package:yt_extractor/yt_extractor.dart';
+ 
++import 'youtube_url.dart';
++
+ void main() {
+   WidgetsFlutterBinding.ensureInitialized();
+   runApp(const LanAudioApp());
+@@ -57,7 +59,7 @@ class HomePage extends StatefulWidget {
+ }
+ 
+ class _HomePageState extends State<HomePage> {
+-  final extractor = YtExtractor(timeout: const Duration(minutes: 2));
++  final extractor = YtExtractor(timeout: const Duration(seconds: 45));
+   final player = AudioPlayer();
+   final query = TextEditingController();
+   final queue = <Track>[];
+@@ -73,18 +75,20 @@ class _HomePageState extends State<HomePage> {
+   bool repeat = false;
+   String status = 'Ищи музыку или вставь ссылку YouTube';
+   int tab = 0;
+-  int generation = 0;
+-  StreamSubscription<PlayerState>? playerSub;
++  int searchGeneration = 0;
++  int playGeneration = 0;
++  StreamSubscription<ProcessingState>? playerSub;
+ 
+   @override
+   void initState() {
+     super.initState();
+-    playerSub = player.playerStateStream.listen((state) {
+-      if (state.processingState == ProcessingState.completed) {
+-        _next();
++    playerSub = player.processingStateStream.distinct().listen((state) {
++      if (state == ProcessingState.completed) {
++        _next(completed: true);
+       }
+     });
+     _loadHistory();
++    _loadDownloads();
+     _initializeExtractor();
+   }
+ 
+@@ -97,6 +101,17 @@ class _HomePageState extends State<HomePage> {
+     }
+   }
+ 
++  Future<void> _loadDownloads() async {
++    final directory = await getApplicationDocumentsDirectory();
++    final files = directory
++        .listSync()
++        .whereType<File>()
++        .map((file) => file.path)
++        .where((path) => path.endsWith('.audio'))
++        .toList();
++    if (mounted) setState(() => downloads.addAll(files));
++  }
++
+   Future<void> _loadHistory() async {
+     final prefs = await SharedPreferences.getInstance();
+     final ids = prefs.getStringList('history') ?? const <String>[];
+@@ -115,61 +130,11 @@ class _HomePageState extends State<HomePage> {
+     super.dispose();
+   }
+ 
+-  String? _extractVideoId(String input) {
+-    final value = input.trim();
+-    if (value.isEmpty) return null;
+-
+-    final directId = RegExp(r'^[A-Za-z0-9_-]{11}$').firstMatch(value);
+-    if (directId != null) return directId.group(0);
+-
+-    final uri = Uri.tryParse(
+-      value.startsWith('http://') || value.startsWith('https://')
+-          ? value
+-          : 'https://$value',
+-    );
+-
+-    if (uri != null) {
+-      final host = uri.host.toLowerCase();
+-      if (host == 'youtu.be' || host.endsWith('.youtu.be')) {
+-        if (uri.pathSegments.isNotEmpty) {
+-          final candidate = uri.pathSegments.first;
+-          if (RegExp(r'^[A-Za-z0-9_-]{11}$').hasMatch(candidate)) {
+-            return candidate;
+-          }
+-        }
+-      }
+-
+-      if (host.contains('youtube.com') || host.contains('youtube-nocookie.com')) {
+-        final queryId = uri.queryParameters['v'];
+-        if (queryId != null &&
+-            RegExp(r'^[A-Za-z0-9_-]{11}$').hasMatch(queryId)) {
+-          return queryId;
+-        }
+-        final segments = uri.pathSegments;
+-        if (segments.length >= 2 &&
+-            const {'shorts', 'live', 'embed', 'v'}.contains(segments.first) &&
+-            RegExp(r'^[A-Za-z0-9_-]{11}$').hasMatch(segments[1])) {
+-          return segments[1];
+-        }
+-      }
+-    }
+-
+-    // Also accept a pasted bare video ID followed by query parameters.
+-    final match = RegExp(r'([A-Za-z0-9_-]{11})').firstMatch(value);
+-    if (match != null &&
+-        (value.length == 11 ||
+-            value.startsWith(match.group(0)!) &&
+-                value.substring(11).startsWith('?'))) {
+-      return match.group(1);
+-    }
+-    return null;
+-  }
+-
+   Future<void> _search() async {
+     final q = query.text.trim();
+     if (q.isEmpty || searching) return;
+ 
+-    final requestId = ++generation;
++    final requestId = ++searchGeneration;
+     setState(() {
+       searching = true;
+       results.clear();
+@@ -177,7 +142,7 @@ class _HomePageState extends State<HomePage> {
+     });
+ 
+     try {
+-      final videoId = _extractVideoId(q);
++      final videoId = extractVideoId(q);
+       if (videoId != null) {
+         final info = await extractor.getStreamInfo(
+           'https://www.youtube.com/watch?v=$videoId',
+@@ -188,7 +153,7 @@ class _HomePageState extends State<HomePage> {
+           author: info.uploaderName,
+           duration: Duration(seconds: info.duration),
+         );
+-        if (!mounted || requestId != generation) return;
++        if (!mounted || requestId != searchGeneration) return;
+         setState(() {
+           results.add(track);
+           status = 'Видео найдено';
+@@ -198,35 +163,53 @@ class _HomePageState extends State<HomePage> {
+         final found = <Track>[];
+         for (final item in page.items) {
+           final itemUrl = item.url;
+-          final id = _extractVideoId(itemUrl);
++          final id = extractVideoId(itemUrl);
+           if (id == null) continue;
+           found.add(Track(
+             id: id,
+             title: item.name,
+             author: item.uploaderName ?? '',
++            duration: item.duration == null || item.duration! <= 0
++                ? null
++                : Duration(seconds: item.duration!),
+           ));
+         }
+-        if (!mounted || requestId != generation) return;
++        if (!mounted || requestId != searchGeneration) return;
+         setState(() {
+           results.addAll(found);
+           status = found.isEmpty
+               ? 'Ничего не найдено. Попробуй изменить запрос.'
+               : 'Найдено: ${found.length}';
+         });
+-        await extractor.dispose(page.sessionId);
++        // Cleanup failure must not replace good results with an error.
++        unawaited(
++          extractor.dispose(page.sessionId).then((_) {}, onError: (_) {}),
++        );
+       }
+     } catch (e) {
+-      if (mounted && requestId == generation) {
++      if (mounted && requestId == searchGeneration) {
+         setState(() => status = 'Ошибка поиска: ${_friendlyError(e)}');
+       }
+     } finally {
+-      if (mounted && requestId == generation) {
++      if (mounted && requestId == searchGeneration) {
+         setState(() => searching = false);
+       }
+     }
+   }
+ 
+   String _friendlyError(Object error) {
++    if (error is ReCaptchaException) {
++      return 'YouTube временно запросил проверку. Подожди и попробуй позже.';
++    }
++    if (error is NetworkException) {
++      return 'Нет соединения с YouTube. Проверь интернет и DNS.';
++    }
++    if (error is ExtractorTimeoutException || error is TimeoutException) {
++      return 'YouTube не ответил вовремя. Попробуй ещё раз.';
++    }
++    if (error is NotFoundException) {
++      return 'Видео не найдено или недоступно.';
++    }
+     final text = error.toString();
+     if (text.contains('ReCaptcha') || text.contains('captcha')) {
+       return 'YouTube временно запросил проверку. Подожди и попробуй позже.';
+@@ -251,7 +234,7 @@ class _HomePageState extends State<HomePage> {
+   }
+ 
+   Future<void> _play(Track track) async {
+-    final requestId = ++generation;
++    final requestId = ++playGeneration;
+     setState(() {
+       current = track;
+       resolving = true;
+@@ -261,10 +244,11 @@ class _HomePageState extends State<HomePage> {
+     try {
+       // Resolve a fresh signed URL every time; YouTube stream URLs expire.
+       final audioUrl = await _resolveAudioUrl(track);
+-      if (!mounted || requestId != generation) return;
++      if (!mounted || requestId != playGeneration) return;
+ 
+-      await player.setUrl(audioUrl);
+-      if (!mounted || requestId != generation) return;
++      await player.stop();
++      await player.setUrl(audioUrl).timeout(const Duration(seconds: 30));
++      if (!mounted || requestId != playGeneration) return;
+       unawaited(player.play());
+ 
+       final prefs = await SharedPreferences.getInstance();
+@@ -278,21 +262,24 @@ class _HomePageState extends State<HomePage> {
+ 
+       if (mounted) setState(() => status = 'Сейчас играет: ${track.title}');
+     } catch (e) {
+-      if (mounted && requestId == generation) {
++      if (mounted && requestId == playGeneration) {
+         setState(() => status = 'Не удалось запустить: ${_friendlyError(e)}');
+       }
+     } finally {
+-      if (mounted && requestId == generation) {
++      if (mounted && requestId == playGeneration) {
+         setState(() => resolving = false);
+       }
+     }
+   }
+ 
+-  Future<void> _next() async {
++  Future<void> _next({bool completed = false}) async {
++    // "Repeat current track" applies when a track ends, not to the skip button.
++    if (completed && repeat && current != null) {
++      await _play(current!);
++      return;
++    }
+     if (queue.isEmpty) {
+-      if (repeat && current != null) {
+-        await _play(current!);
+-      } else if (mounted) {
++      if (mounted) {
+         setState(() => status = 'Очередь закончилась');
+       }
+       return;
+@@ -311,10 +298,12 @@ class _HomePageState extends State<HomePage> {
+       status = 'Загружаем: ${track.title}';
+     });
+ 
++    final client = HttpClient()
++      ..connectionTimeout = const Duration(seconds: 20);
++    File? partial;
+     IOSink? sink;
+     try {
+       final audioUrl = await _resolveAudioUrl(track);
+-      final client = HttpClient();
+       final request = await client.getUrl(Uri.parse(audioUrl));
+       final response = await request.close();
+       if (response.statusCode < 200 || response.statusCode >= 300) {
+@@ -324,10 +313,12 @@ class _HomePageState extends State<HomePage> {
+       final directory = await getApplicationDocumentsDirectory();
+       final safeName = track.title.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
+       final file = File('${directory.path}/${safeName}_${track.id}.audio');
+-      sink = file.openWrite();
+-      await response.pipe(sink);
++      partial = File('${file.path}.part');
++      sink = partial.openWrite();
++      await response.timeout(const Duration(seconds: 30)).pipe(sink);
+       sink = null;
+-      client.close();
++      await partial.rename(file.path);
++      partial = null;
+ 
+       if (mounted) {
+         setState(() {
+@@ -336,11 +327,15 @@ class _HomePageState extends State<HomePage> {
+         });
+       }
+     } catch (e) {
+-      await sink?.close();
++      try {
++        await sink?.close();
++        await partial?.delete();
++      } catch (_) {}
+       if (mounted) {
+         setState(() => status = 'Ошибка загрузки: ${_friendlyError(e)}');
+       }
+     } finally {
++      client.close(force: true);
+       if (mounted) setState(() => downloading = false);
+     }
+   }
+@@ -567,7 +562,7 @@ class _HomePageState extends State<HomePage> {
+                   },
+                 ),
+                 IconButton(
+-                  onPressed: _next,
++                  onPressed: () => _next(),
+                   icon: const Icon(Icons.skip_next),
+                 ),
+                 IconButton(
+diff --git a/lib/youtube_url.dart b/lib/youtube_url.dart
+new file mode 100644
+index 0000000..5c7fcc6
+--- /dev/null
++++ b/lib/youtube_url.dart
+@@ -0,0 +1,28 @@
++/// Returns the video ID of a YouTube link, or null for anything else.
++/// A bare word is never treated as an ID: 11-letter queries such as
++/// "Radioactive" must go to the search.
++String? extractVideoId(String input) {
++  final value = input.trim();
++  if (value.isEmpty || value.contains(RegExp(r'\s'))) return null;
++
++  final uri = Uri.tryParse(value.contains('://') ? value : 'https://$value');
++  if (uri == null) return null;
++
++  final host = uri.host.toLowerCase();
++  bool isHost(String domain) => host == domain || host.endsWith('.$domain');
++  final segments = uri.pathSegments;
++  String? id;
++
++  if (isHost('youtu.be')) {
++    if (segments.isNotEmpty) id = segments.first;
++  } else if (isHost('youtube.com') || isHost('youtube-nocookie.com')) {
++    id = uri.queryParameters['v'];
++    if (id == null &&
++        segments.length >= 2 &&
++        const {'shorts', 'live', 'embed', 'v'}.contains(segments.first)) {
++      id = segments[1];
++    }
++  }
++
++  return id != null && RegExp(r'^[A-Za-z0-9_-]{11}$').hasMatch(id) ? id : null;
++}
+diff --git a/test/youtube_url_test.dart b/test/youtube_url_test.dart
+new file mode 100644
+index 0000000..9c252e7
+--- /dev/null
++++ b/test/youtube_url_test.dart
+@@ -0,0 +1,32 @@
++import 'package:flutter_test/flutter_test.dart';
++import 'package:lan_audio/youtube_url.dart';
++
++void main() {
++  const id = 'dQw4w9WgXcQ';
++
++  test('supported link formats', () {
++    for (final url in [
++      'https://www.youtube.com/watch?v=$id',
++      'youtube.com/watch?v=$id&list=PL123',
++      'https://youtu.be/$id?si=abc',
++      'https://youtube.com/shorts/$id?si=abc',
++      'https://music.youtube.com/watch?v=$id',
++    ]) {
++      expect(extractVideoId(url), id, reason: url);
++    }
++  });
++
++  test('search queries and foreign links are not IDs', () {
++    for (final input in [
++      '',
++      'music',
++      'disposal unit',
++      'Radioactive',
++      'AC/DC & co?',
++      'https://notyoutube.com/watch?v=$id',
++      'https://youtu.be/short',
++    ]) {
++      expect(extractVideoId(input), isNull, reason: input);
++    }
++  });
++}
+-- 
+2.43.0
+
