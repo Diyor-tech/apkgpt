@@ -203,7 +203,7 @@ class _HomePageState extends State<HomePage> {
           found.add(Track(
             id: id,
             title: item.name,
-            author: item.uploaderName,
+            author: item.uploaderName ?? '',
           ));
         }
         if (!mounted || requestId != generation) return;
