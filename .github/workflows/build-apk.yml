@@ -27,33 +27,20 @@ jobs:
         run: |
           python3 - <<'PY'
           from pathlib import Path
-          import re
 
           root = Path("android/build.gradle.kts")
-          if not root.exists():
-              raise SystemExit("Expected Kotlin DSL android/build.gradle.kts")
           s = root.read_text()
           if "jitpack.io" not in s:
-              s = re.sub(
-                  r"(allprojects\\s*\\{\\s*repositories\\s*\\{)",
-                  r'\\1\\n        maven { url = uri("https://jitpack.io") }',
-                  s,
-                  count=1,
-              )
+              s = s.replace("mavenCentral()", 'mavenCentral()\\n        maven { url = uri("https://jitpack.io") }', 1)
           root.write_text(s)
 
           app = Path("android/app/build.gradle.kts")
           s = app.read_text()
           if "isCoreLibraryDesugaringEnabled" not in s:
-              s = re.sub(
-                  r"(compileOptions\\s*\\{)",
-                  r"\\1\\n        isCoreLibraryDesugaringEnabled = true",
-                  s,
-                  count=1,
-              )
+              s = s.replace("compileOptions {", "compileOptions {\\n        isCoreLibraryDesugaringEnabled = true", 1)
           if "coreLibraryDesugaring(" not in s:
               s += '\\ndependencies {\\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.5")\\n}\\n'
-          s = re.sub(r"minSdk = flutter\\.minSdkVersion", "minSdk = 24", s)
+          s = s.replace("minSdk = flutter.minSdkVersion", "minSdk = 24")
           app.write_text(s)
 
           manifest = Path("android/app/src/main/AndroidManifest.xml")
