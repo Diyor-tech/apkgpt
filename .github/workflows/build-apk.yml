@@ -28,25 +28,27 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
 
+          nl = chr(10)
           root = Path("android/build.gradle.kts")
           s = root.read_text()
           if "jitpack.io" not in s:
-              s = s.replace("mavenCentral()", 'mavenCentral()\\n        maven { url = uri("https://jitpack.io") }', 1)
+              s = s.replace("mavenCentral()", 'mavenCentral()' + nl + '        maven { url = uri("https://jitpack.io") }', 1)
           root.write_text(s)
 
           app = Path("android/app/build.gradle.kts")
           s = app.read_text()
           if "isCoreLibraryDesugaringEnabled" not in s:
-              s = s.replace("compileOptions {", "compileOptions {\\n        isCoreLibraryDesugaringEnabled = true", 1)
+              s = s.replace("compileOptions {", "compileOptions {" + nl + "        isCoreLibraryDesugaringEnabled = true", 1)
           if "coreLibraryDesugaring(" not in s:
-              s += '\\ndependencies {\\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.5")\\n}\\n'
+              s += nl + 'dependencies {' + nl + '    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.5")' + nl + '}' + nl
           s = s.replace("minSdk = flutter.minSdkVersion", "minSdk = 24")
           app.write_text(s)
 
           manifest = Path("android/app/src/main/AndroidManifest.xml")
           xml = manifest.read_text()
           if 'android.permission.INTERNET' not in xml:
-              xml = xml.replace('<application', '    <uses-permission android:name="android.permission.INTERNET"/>\\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>\\n    <application', 1)
+              permissions = '    <uses-permission android:name="android.permission.INTERNET"/>' + nl + '    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>' + nl
+              xml = xml.replace('<application', permissions + '    <application', 1)
           manifest.write_text(xml)
           print(root.read_text())
           print(app.read_text())
